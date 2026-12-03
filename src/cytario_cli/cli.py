@@ -10,6 +10,12 @@ Commands:
                                    and token state.
   connections list [--json]       List the user's connections with their grants.
   connections setup [--all | NAME] Write AWS CLI profiles + token files.
+                                   [--aws-config-file PATH] writes the profiles
+                                   (and token files) to a chosen file for
+                                   sandboxed runs — pair it with AWS_CONFIG_FILE.
+  connections env NAME             Print AWS_* exports for one connection so
+                                   boto3 / DuckDB / aws need no profile at all
+                                   (AWS_ROLE_ARN, AWS_WEB_IDENTITY_TOKEN_FILE, …).
   rclone setup [--all | NAME]     Write rclone remotes (env_auth via the AWS
                                    profiles) for local mounting with
                                    `rclone mount` / `rclone nfsmount`.
@@ -24,10 +30,18 @@ persisted default from the last login. The host is the cytario WEB app
 (e.g. https://app.cytario.com) — not the identity host; the identity endpoints
 are derived from it automatically.
 
+Sandboxed agents (or any environment where ~/.config and ~/.aws are not
+writable) set CYTARIO_STATE_DIR: reads still find the existing sign-in in
+~/.config/cytario/cli, while refreshed state and token files go to the
+override directory, and `connections setup --aws-config-file` puts the
+profiles next to it. CYTARIO_CLI_HOME (full state override) and
+CYTARIO_CLI_AWS_HOME (token-file override) remain supported.
+
 Usage:
   cytario auth login --host https://app.cytario.com
   cytario connections list --json
   cytario connections setup --all
+  cytario connections env my-connection   # eval "$(cytario connections env …)"
   cytario rclone setup --all
   cytario image describe s3://bucket/slide.ome.tif
   aws s3 ls --profile cytario-<org>-<slug>
@@ -41,14 +55,23 @@ import os
 import sys
 import time
 from pathlib import Path  # Typer resolves option annotations at runtime
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 import typer
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 from . import __version__
 from .api import ApiError, list_connections, serves_cytario_api
 from .awsconfig import Connection, write_profile
-from .config import CliState, refresh_lock, write_token_file
+from .config import (
+    CliState,
+    StateWriteError,
+    refresh_lock,
+    state_dir_is_redirected,
+    write_token_file,
+)
 from .imagedescribe import (
     MIN_AGENT_DESCRIBE_WEB,
     describe_flow,
@@ -119,12 +142,32 @@ def _resolve_host(host: str | None) -> str:
     raise typer.Exit(code=2)
 
 
+def _with_refresh_lock(state: CliState, needs_refresh: Callable[[CliState], None]) -> None:
+    """Take the refresh lock; convert a sandbox write-denial into one hint line."""
+    try:
+        with refresh_lock():
+            needs_refresh(state)
+    except StateWriteError as error:
+        _state_write_failed(error)
+
+
 def _load_state() -> CliState:
     state = CliState.load()
     if not state:
         typer.secho("Not signed in. Run `cytario auth login --host <url>`.", fg=typer.colors.RED)
         raise typer.Exit(code=2)
     return state
+
+
+def _state_write_failed(error: StateWriteError) -> None:
+    """Report a state/token/profile write denial as one actionable line."""
+    typer.secho(str(error), fg=typer.colors.RED)
+    if not state_dir_is_redirected():
+        typer.secho(
+            "Sandboxed? set CYTARIO_STATE_DIR to a writable directory and re-run.",
+            fg=typer.colors.RED,
+        )
+    raise typer.Exit(code=1) from error
 
 
 # A cached token is reused while it is this far from expiry — the margin one
@@ -144,11 +187,14 @@ def _fresh_id_token(state: CliState, min_validity: float = REFRESH_MARGIN_SECOND
     expiry = id_token_expiry(state.id_token) if state.id_token else 0.0
     if _has_validity(expiry, min_validity):
         return state.id_token
-    with refresh_lock():
-        _adopt_persisted_tokens(state)
-        expiry = id_token_expiry(state.id_token) if state.id_token else 0.0
-        if not _has_validity(expiry, min_validity):
-            _refresh_tokens(state)
+
+    def _under_lock(st: CliState) -> None:
+        _adopt_persisted_tokens(st)
+        locked_expiry = id_token_expiry(st.id_token) if st.id_token else 0.0
+        if not _has_validity(locked_expiry, min_validity):
+            _refresh_tokens(st)
+
+    _with_refresh_lock(state, _under_lock)
     return state.id_token
 
 
@@ -205,7 +251,10 @@ def _store_refreshed_tokens(state: CliState, tokens: dict[str, str]) -> None:
     if tokens.get("access_token"):
         state.access_token = tokens["access_token"]
         state.access_token_expires_at = time.time() + float(tokens.get("expires_in", 0))
-    state.save()
+    try:
+        state.save()
+    except StateWriteError as error:
+        _state_write_failed(error)
 
 
 def _fresh_access_token(state: CliState, min_validity: float = REFRESH_MARGIN_SECONDS) -> str:
@@ -219,10 +268,13 @@ def _fresh_access_token(state: CliState, min_validity: float = REFRESH_MARGIN_SE
         return state.access_token
     # A grant call rotates both tokens, so this shares the ID-token path (and
     # its lock) rather than redeeming the single-use grant a second time.
-    with refresh_lock():
-        _adopt_persisted_tokens(state)
-        if not (state.access_token and _has_validity(state.access_token_expires_at, min_validity)):
-            _refresh_tokens(state)
+
+    def _under_lock(st: CliState) -> None:
+        _adopt_persisted_tokens(st)
+        if not (st.access_token and _has_validity(st.access_token_expires_at, min_validity)):
+            _refresh_tokens(st)
+
+    _with_refresh_lock(state, _under_lock)
     if not state.access_token:
         typer.secho(
             "No access token available. Run `cytario auth login` to sign in again.",
@@ -275,7 +327,10 @@ def auth_login(
         if tokens.get("access_token")
         else 0.0,
     )
-    state.save()
+    try:
+        state.save()
+    except StateWriteError as error:
+        _state_write_failed(error)
     typer.secho(f"Signed in to {resolved_host}.", fg=typer.colors.GREEN)
 
 
@@ -301,9 +356,12 @@ def _refresh_token_files(host: str, access_token: str, id_token: str) -> None:
     except ApiError as error:
         typer.secho(f"Could not list connections: {error}", fg=typer.colors.RED)
         raise typer.Exit(code=1) from error
-    for connection in connections:
-        if connection.can_setup:
-            write_token_file(connection.slug, id_token)
+    try:
+        for connection in connections:
+            if connection.can_setup:
+                write_token_file(connection.slug, id_token)
+    except StateWriteError as error:
+        _state_write_failed(error)
     typer.secho(f"Refreshed {len(connections)} token file(s).", fg=typer.colors.GREEN)
 
 
@@ -453,6 +511,15 @@ def connections_setup(
         str | None, typer.Argument(help="Connection name (defaults to --all when omitted)")
     ] = None,
     host: Annotated[str | None, typer.Option(help="Cytario host")] = None,
+    aws_config_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--aws-config-file",
+            help="Write the AWS profiles to this file instead of ~/.aws/config "
+            "(token files go next to it under <dir>/cytario/) — for runs where "
+            "~/.aws is not writable; point AWS_CONFIG_FILE at the file",
+        ),
+    ] = None,
 ) -> None:
     """Write an AWS CLI profile (web_identity_token_file) for each connection."""
     usable, id_token, has_public = _usable_connections(host, setup_all, name)
@@ -464,12 +531,27 @@ def connections_setup(
             fg=typer.colors.YELLOW,
         )
 
+    config_file = aws_config_file.expanduser() if aws_config_file else None
+    from . import awsconfig  # noqa: PLC0415
+
+    config_path = config_file or awsconfig.AWS_CONFIG_PATH
+    tokens_dir = config_path.parent / "cytario" if config_file else None
     settable = [connection for connection in usable if connection.can_setup]
-    for connection in settable:
-        token_file = write_token_file(connection.slug, id_token)
-        profile = write_profile(connection, token_file)
+    try:
+        for connection in settable:
+            token_file = write_token_file(connection.slug, id_token, tokens_dir)
+            profile = write_profile(connection, token_file, config_path)
+            typer.secho(
+                f"{connection.name}: profile {profile!r} ready (token {token_file}).", fg=typer.colors.GREEN
+            )
+    except StateWriteError as error:
+        _state_write_failed(error)
+    if aws_config_file:
         typer.secho(
-            f"{connection.name}: profile {profile!r} ready (token {token_file}).", fg=typer.colors.GREEN
+            f"Profiles written to {config_path} — export AWS_CONFIG_FILE={config_path} "
+            "(and AWS_SHARED_CREDENTIALS_FILE to a writable empty file) before running "
+            "aws / boto3 / DuckDB.",
+            fg=typer.colors.YELLOW,
         )
     if not settable:
         typer.secho(
@@ -477,6 +559,77 @@ def connections_setup(
             "public (credential-less) connections.",
             fg=typer.colors.YELLOW,
         )
+
+
+def _shlex_quote_posix(value: str) -> str:
+    import shlex  # noqa: PLC0415
+
+    return shlex.quote(value)
+
+
+def _shlex_quote_fish(value: str) -> str:
+    if value and not any(character in value for character in " '\"\\$"):
+        return value
+    escaped = value.replace("\\", "\\\\").replace("'", "\\'")
+    return f"'{escaped}'"
+
+
+@connections_app.command("env")
+def connections_env(
+    name: Annotated[str, typer.Argument(help="Connection name")],
+    host: Annotated[str | None, typer.Option(help="Cytario host")] = None,
+    shell: Annotated[
+        str | None,
+        typer.Option(help="Quote for this shell: posix (default) or fish"),
+    ] = None,
+) -> None:
+    """Print AWS_* exports for one connection (no profile, no ~/.aws reads).
+
+    botocore (boto3), the AWS CLI v2, and DuckDB's credential chain all
+    honour AWS_ROLE_ARN + AWS_WEB_IDENTITY_TOKEN_FILE (+ AWS_ENDPOINT_URL
+    for S3-compatible providers), so exporting these variables — the token
+    file is written (or refreshed) under the CLI's token directory — needs
+    no AWS profile at all. The output is `export` lines for POSIX shells;
+    pass --shell fish for fish syntax.
+    """
+    from .awsconfig import PLACEHOLDER_ROLE_ARN, _is_aws_endpoint  # noqa: PLC0415
+
+    usable, id_token, _ = _usable_connections(host, False, name)
+    connection = usable[0]
+    if not connection.can_setup:
+        typer.secho(
+            f"{connection.name} has no federatable grant (public connections read "
+            "anonymously — no environment is needed).",
+            fg=typer.colors.RED,
+        )
+        raise typer.Exit(code=1)
+    try:
+        token_file = write_token_file(connection.slug, id_token)
+    except StateWriteError as error:
+        _state_write_failed(error)
+
+    role_arn = connection.role_arn
+    if not role_arn and not _is_aws_endpoint(connection.s3_endpoint):
+        role_arn = PLACEHOLDER_ROLE_ARN
+    exports = [
+        ("AWS_ROLE_ARN", role_arn or ""),
+        ("AWS_WEB_IDENTITY_TOKEN_FILE", str(token_file)),
+        ("AWS_ROLE_SESSION_NAME", "cytario-cli"),
+    ]
+    if not _is_aws_endpoint(connection.s3_endpoint):
+        exports.append(("AWS_ENDPOINT_URL", connection.s3_endpoint))
+
+    for key, value in exports:
+        if shell == "fish":
+            typer.echo(f"set -gx {key} {_shlex_quote_fish(value)}")
+        else:
+            typer.echo(f"export {key}={_shlex_quote_posix(value)}")
+    typer.secho(
+        "ID tokens are short-lived — re-run this command (or `cytario auth refresh`) "
+        "when aws/boto3 report ExpiredToken.",
+        err=True,
+        fg=typer.colors.YELLOW,
+    )
 
 
 @rclone_app.command("setup")
@@ -509,8 +662,11 @@ def rclone_setup(
             )
         else:
             # The remote authenticates through this AWS profile; keep it current.
-            token_file = write_token_file(connection.slug, id_token)
-            profile = write_profile(connection, token_file)
+            try:
+                token_file = write_token_file(connection.slug, id_token)
+                profile = write_profile(connection, token_file)
+            except StateWriteError as error:
+                _state_write_failed(error)
             try:
                 remote = write_remote(connection)
             except RcloneError as error:

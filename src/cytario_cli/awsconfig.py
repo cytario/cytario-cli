@@ -19,6 +19,7 @@ validation step then reports it instead of silently rewriting.
 from __future__ import annotations
 
 import configparser
+import errno
 import os
 import re
 import tempfile
@@ -26,6 +27,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from configupdater import ConfigUpdater
+
+from .config import StateWriteError
 
 PROFILE_PREFIX = "cytario-"
 AWS_CONFIG_PATH = Path.home() / ".aws" / "config"
@@ -194,29 +197,39 @@ def _validate(updater: ConfigUpdater, path: Path) -> None:
 
 
 def _atomic_write(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", text=False)
-    tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        tmp_path.chmod(0o600)
-        tmp_path.replace(path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", text=False)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            tmp_path.chmod(0o600)
+            tmp_path.replace(path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+    except OSError as error:
+        if error.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+            raise StateWriteError(
+                f"cannot write {path.parent} (permission denied — sandboxed?); "
+                "pass --aws-config-file <writable-path> and point AWS_CONFIG_FILE at it"
+            ) from error
         raise
 
 
-def write_profile(connection: Connection, token_file: Path) -> str:
+def write_profile(connection: Connection, token_file: Path, config_path: Path | None = None) -> str:
     """Upsert the AWS CLI profile block for a connection; return the profile name.
 
-    Loads ~/.aws/config through ConfigUpdater, healing damage older releases
-    left behind, replaces or adds the managed profile section, then writes
-    atomically after validating the result. Sections the CLI does not own are
-    never modified.
+    Loads the target config file (default ~/.aws/config, or the file a
+    sandboxed run chose with --aws-config-file) through ConfigUpdater, healing
+    damage older releases left behind, replaces or adds the managed profile
+    section, then writes atomically after validating the result. Sections the
+    CLI does not own are never modified.
     """
-    updater = _parse(AWS_CONFIG_PATH)
+    target = AWS_CONFIG_PATH if config_path is None else config_path
+    updater = _parse(target)
     _upsert(updater, connection, token_file)
-    _validate(updater, AWS_CONFIG_PATH)
-    _atomic_write(AWS_CONFIG_PATH, str(updater))
+    _validate(updater, target)
+    _atomic_write(target, str(updater))
     return profile_name(connection)
