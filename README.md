@@ -24,7 +24,9 @@ with connection data using the workstation's standard AWS tooling.
   anonymous reads; `rclone setup` covers them. Connections are listed
   across all your organizations; the org qualifier in the profile name keeps
   same-named connections from different orgs distinct (single-org setups
-  are unaffected).
+  are unaffected). With `--aws-config-file <path>` the profiles (and the
+  token files, under `<dir>/cytario/`) go to a file of your choosing — for
+  runs where `~/.aws` is not writable (see Sandboxed environments).
 - **`cytario rclone setup [--all | <name>]`** — writes one rclone remote per
   connection (`[cytario-<org>-<name>]`, `env_auth = true` + `profile`, no
   credentials stored) into the rclone config, refreshing the AWS profile it
@@ -50,6 +52,37 @@ with connection data using the workstation's standard AWS tooling.
   token files ahead of expiry; a cached token is reused until it is close to
   expiry and concurrent invocations share one refresh rather than racing the
   single-use grant.
+- **`cytario connections env <name>`** — prints `export AWS_ROLE_ARN=…`,
+  `AWS_WEB_IDENTITY_TOKEN_FILE=…`, `AWS_ROLE_SESSION_NAME=…` (plus
+  `AWS_ENDPOINT_URL` for S3-compatible providers) for one connection, after
+  writing its token file. `eval "$(cytario connections env <name>)"` gives
+  boto3, the AWS CLI v2, and DuckDB's credential chain everything they need
+  with no AWS profile — the environment-variable route when `~/.aws` is not
+  readable or writable.
+
+### Sandboxed environments (read-only `~/.aws` or `~/.config`)
+
+Command sandboxes and restricted containers often deny writes to `~/.config`
+and `~/.aws`. The CLI runs there without weakening the sandbox:
+
+```bash
+export CYTARIO_STATE_DIR="$TMPDIR/cytario"   # reads the existing session from
+                                              # ~/.config/cytario/cli; writes
+                                              # refreshed state and token files
+                                              # ($TMPDIR/cytario/tokens/) there
+cytario connections setup --all --aws-config-file "$CYTARIO_STATE_DIR/aws/config"
+export AWS_CONFIG_FILE="$CYTARIO_STATE_DIR/aws/config"
+export AWS_SHARED_CREDENTIALS_FILE="$CYTARIO_STATE_DIR/aws/credentials"  # may stay empty
+
+# or, with no profile at all:
+eval "$(cytario connections env my-connection)"
+```
+
+A permission-denied on any CLI-owned path exits with one actionable line
+(`cannot write … (sandboxed?)`) naming the override to set, never a
+traceback. Under a `CYTARIO_STATE_DIR` redirect the rotated refresh grant is
+also written back to `~/.config/cytario/cli` whenever that is writable, so
+the sandbox run never invalidates the user's normal sign-in.
 
 Agents: see the packaged skill file ([`src/cytario_cli/skills/cytario-cli.md`](src/cytario_cli/skills/cytario-cli.md))
 for the tool-neutral agent workflow shipped with this repo — what Cytario is,

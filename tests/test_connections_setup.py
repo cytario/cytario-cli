@@ -72,7 +72,7 @@ class TestConnectionsSetup:
         state.save()
         respx.get(f"{HOST}/api/me/connections").respond(json=connection_payload())
 
-        cli.connections_setup(setup_all=True, name=None, host=None)
+        cli.connections_setup(setup_all=True, name=None, host=None, aws_config_file=None)
 
         output = capsys.readouterr().out
         assert "Demo: profile 'cytario-acme-demo' ready" in output
@@ -96,7 +96,7 @@ class TestConnectionsSetup:
         )
         respx.get(f"{HOST}/api/me/connections").respond(json=payload)
 
-        cli.connections_setup(setup_all=True, name=None, host=None)
+        cli.connections_setup(setup_all=True, name=None, host=None, aws_config_file=None)
 
         output = capsys.readouterr().out
         assert "Public (credential-less) connections are skipped here" in output
@@ -125,7 +125,7 @@ class TestConnectionsSetup:
         )
         respx.get(f"{HOST}/api/me/connections").respond(json=payload)
 
-        cli.connections_setup(setup_all=True, name=None, host=None)
+        cli.connections_setup(setup_all=True, name=None, host=None, aws_config_file=None)
 
         output = capsys.readouterr().out
         assert "Public (credential-less) connections are skipped here" in output
@@ -154,7 +154,7 @@ class TestConnectionsSetup:
         payload["connections"].append(second)
         respx.get(f"{HOST}/api/me/connections").respond(json=payload)
 
-        cli.connections_setup(setup_all=True, name=None, host=None)
+        cli.connections_setup(setup_all=True, name=None, host=None, aws_config_file=None)
 
         output = capsys.readouterr().out
         assert "Demo: profile 'cytario-acme-demo' ready" in output

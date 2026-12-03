@@ -101,6 +101,50 @@ workstation's standard AWS tooling — never with the user's browser credentials
    looping it. This applies to long-running mounts too — see "Mounting with
    rclone".
 
+## Sandboxed agents (read-only ~/.aws or ~/.config)
+
+Command sandboxes (Claude Code sandboxing, restricted CI containers) commonly
+ deny writes to `~/.config` and `~/.aws`. The CLI needs no sandbox override —
+ it has a dedicated mode. **Do not ask the user to disable the sandbox.**
+
+The pattern, all inside the sandbox:
+
+1. `export CYTARIO_STATE_DIR=$TMPDIR/cytario` — the CLI reads the user's
+   existing session from `~/.config/cytario/cli` (reads are typically
+   allowed) and writes refreshed state **and token files**
+   (`$CYTARIO_STATE_DIR/tokens/`) to the override directory. No re-login
+   inside the sandbox, no loopback port, and no `~/.aws` write at all. The
+   rotated grant is also written back to `~/.config` when that is writable,
+   so the user's next normal CLI use does not find a dead grant.
+2. `cytario connections setup --all --aws-config-file $CYTARIO_STATE_DIR/aws/config`
+   — profiles go to that file and token files go next to it under
+   `<dir>/cytario/`. Then export
+   `AWS_CONFIG_FILE=$CYTARIO_STATE_DIR/aws/config` and
+   `AWS_SHARED_CREDENTIALS_FILE=<a writable empty file>` before running
+   `aws`, boto3, or DuckDB. (Both exports: botocore still consults
+   `~/.aws/credentials` unless `AWS_SHARED_CREDENTIALS_FILE` points
+   elsewhere.)
+3. Or skip profiles entirely: `eval "$(cytario connections env <name>)"`
+   exports `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`,
+   `AWS_ROLE_SESSION_NAME` (and `AWS_ENDPOINT_URL` for S3-compatible
+   providers); under a `CYTARIO_STATE_DIR` redirect the token file it writes
+   lives inside the override directory, so no `~/.aws` read or write
+   happens at all — botocore, the AWS CLI v2, and DuckDB's credential
+   chain (the AWS C++ SDK) all honour these variables. `--shell fish`
+   emits `set -gx` lines instead.
+4. Network: the sandbox must still reach the cytario web host, the identity
+   host, STS, and the S3 endpoints — declare those as allowed domains on
+   each command. That is a per-command request, not a settings change.
+
+If the CLI prints `cannot write … (sandboxed?)`, it hit a denial this pattern
+has not covered — surface it to the user once with the exact line rather than
+retrying, and never loop a failing command. Prefer `$TMPDIR` over the
+workspace for state and token files, so the short-lived grant cannot be
+committed by accident. AWS CLI v2 additionally caches assumed-role
+credentials in `~/.aws/cli/cache`; when that write is denied, prefer the
+`connections env` route (boto3 keeps the cache in memory only and is
+unaffected).
+
 ## How Cytario data is laid out in the bucket
 
 Expect images and their companions under the connection prefix; some of these
@@ -472,6 +516,8 @@ boto3) to *work*.
   directory listings; when listing a bucket for the user, note them as
   Cytario-managed companions, not content. Only edit them when the user asks.
 - Prefer `connections list --json` (machine-readable) over parsing table output.
+- Prefer `connections env <name>` over profiles inside a sandbox (see
+  "Sandboxed agents") — it needs no `~/.aws` read or write at all.
 - Name-locality: profiles are `cytario-<org>-<connection-name>`; token files
   `~/.aws/cytario/<org>-<connection-name>/id_token`; rclone remotes
   `cytario-<org>-<connection-name>` (see "Mounting with rclone"). The
